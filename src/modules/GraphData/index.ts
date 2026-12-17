@@ -151,11 +151,6 @@ export class GraphData {
   /** Per-point attractor strength coefficients (`undefined` = every point uses `1`). */
   public pointAttractorStrength: Float32Array | undefined
 
-  /** Links grouped by source point; `neighbors` holds each link's target. */
-  public linksBySource: LinksByPoint | undefined
-  /** Links grouped by target point; `neighbors` holds each link's source. */
-  public linksByTarget: LinksByPoint | undefined
-
   public degree: number[] | undefined
   public inDegree: number[] | undefined
   public outDegree: number[] | undefined
@@ -171,6 +166,18 @@ export class GraphData {
 
   private _isLinkGroupingStale = true
   private _linkGroupingPointsNumber: number | undefined
+  /**
+   * Per-point link counts as prefix sums, built on every `update()` that changes the
+   * links: they give the degrees and cost one `Uint32` per point.
+   */
+  private _sourceOffsets: Uint32Array | undefined
+  private _targetOffsets: Uint32Array | undefined
+  /**
+   * The grouped links themselves (two `Uint32` per link and direction), built on first
+   * read of `linksBySource` / `linksByTarget` and dropped when the links change.
+   */
+  private _linksBySource: LinksByPoint | undefined
+  private _linksByTarget: LinksByPoint | undefined
   private _inputPointRenderOrder: ArrayLike<number> | undefined
   private _isPointRenderOrderStale = true
   private _pointRenderOrderPointsNumber: number | undefined
@@ -196,6 +203,22 @@ export class GraphData {
 
   public get linksNumber (): number | undefined {
     return this.links && this.links.length / 2
+  }
+
+  /**
+   * Links grouped by source point; `neighbors` holds each link's target.
+   * Built on first read: a graph that runs no link force and asks for no
+   * neighbours never pays its 16 bytes per link (both directions).
+   */
+  public get linksBySource (): LinksByPoint | undefined {
+    if (!this._linksBySource) this._fillLinksByPoint()
+    return this._linksBySource
+  }
+
+  /** Links grouped by target point; `neighbors` holds each link's source. Built on first read, like `linksBySource`. */
+  public get linksByTarget (): LinksByPoint | undefined {
+    if (!this._linksByTarget) this._fillLinksByPoint()
+    return this._linksByTarget
   }
 
   /**
@@ -832,15 +855,21 @@ export class GraphData {
     return [...result]
   }
 
+  /**
+   * Counts each point's links into `_sourceOffsets` / `_targetOffsets` and drops the
+   * grouped links, which `_fillLinksByPoint` rebuilds on the next read.
+   */
   private _groupLinksByPoint (): void {
     const { links, linksNumber, pointsNumber } = this
     this._isLinkGroupingStale = false
     this._linkGroupingPointsNumber = pointsNumber
     this._sourceIndexToTargetIndices = undefined
     this._targetIndexToSourceIndices = undefined
+    this._linksBySource = undefined
+    this._linksByTarget = undefined
     if (links === undefined || linksNumber === undefined || pointsNumber === undefined) {
-      this.linksBySource = undefined
-      this.linksByTarget = undefined
+      this._sourceOffsets = undefined
+      this._targetOffsets = undefined
       return
     }
 
@@ -860,6 +889,20 @@ export class GraphData {
       sourceOffsets[point + 1] = (sourceOffsets[point + 1] as number) + (sourceOffsets[point] as number)
       targetOffsets[point + 1] = (targetOffsets[point + 1] as number) + (targetOffsets[point] as number)
     }
+    this._sourceOffsets = sourceOffsets
+    this._targetOffsets = targetOffsets
+  }
+
+  /**
+   * Fills `_linksBySource` / `_linksByTarget` from the offsets of the last
+   * `_groupLinksByPoint`. `links` and the point count change only in `update()`,
+   * which regroups, so the offsets always describe the current links here.
+   */
+  private _fillLinksByPoint (): void {
+    const { links, linksNumber, pointsNumber } = this
+    const sourceOffsets = this._sourceOffsets
+    const targetOffsets = this._targetOffsets
+    if (!sourceOffsets || !targetOffsets || links === undefined || linksNumber === undefined || pointsNumber === undefined) return
 
     const groupedLinksNumber = sourceOffsets[pointsNumber] as number
     const linksBySource = { offsets: sourceOffsets, neighbors: new Uint32Array(groupedLinksNumber), linkIndices: new Uint32Array(groupedLinksNumber) }
@@ -879,8 +922,8 @@ export class GraphData {
       linksByTarget.neighbors[targetSlot] = sourceIndex
       linksByTarget.linkIndices[targetSlot] = i
     }
-    this.linksBySource = linksBySource
-    this.linksByTarget = linksByTarget
+    this._linksBySource = linksBySource
+    this._linksByTarget = linksByTarget
   }
 
   private _calculateDegrees (): void {
@@ -896,8 +939,8 @@ export class GraphData {
     this.inDegree = new Array(pointsNumber).fill(0)
     this.outDegree = new Array(pointsNumber).fill(0)
 
-    const sourceOffsets = this.linksBySource?.offsets
-    const targetOffsets = this.linksByTarget?.offsets
+    const sourceOffsets = this._sourceOffsets
+    const targetOffsets = this._targetOffsets
     if (!sourceOffsets || !targetOffsets) return
     for (let i = 0; i < pointsNumber; i++) {
       const inDegree = (targetOffsets[i + 1] as number) - (targetOffsets[i] as number)
